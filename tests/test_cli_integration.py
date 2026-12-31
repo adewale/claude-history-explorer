@@ -18,6 +18,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
+from hypothesis import example, given
+from hypothesis import strategies as st
+from rich.console import Console
 
 from claude_history_explorer.cli import main
 from claude_history_explorer.history import (
@@ -519,16 +522,19 @@ class TestExportCommand:
 
     def test_export_json_format(self, runner, mock_session):
         """Test export command with JSON format."""
-        with patch('claude_history_explorer.cli.get_session_by_id', return_value=mock_session):
-            result = runner.invoke(main, ['export', 'abc123', '-f', 'json'])
+        console = Console(width=120, color_system=None, force_terminal=False)
+        with (
+            patch("claude_history_explorer.cli.get_session_by_id", return_value=mock_session),
+            patch("claude_history_explorer.cli.console", console),
+        ):
+            result = runner.invoke(main, ["export", "abc123", "-f", "json"])
 
             assert result.exit_code == 0
-            # Should be valid JSON
-            try:
-                json.loads(result.output)
-            except json.JSONDecodeError:
-                # Output might have extra text, just check for JSON markers
-                assert '{' in result.output
+            data = json.loads(result.output)
+            assert data["session_id"] == mock_session.session_id
+            assert [m["content"] for m in data["messages"]] == [
+                m.content for m in mock_session.messages
+            ]
 
     def test_export_markdown_format(self, runner, mock_session):
         """Test export command with Markdown format."""
@@ -546,21 +552,37 @@ class TestExportCommand:
 
             assert result.exit_code == 0
 
-    def test_export_to_file(self, runner, mock_session):
-        """Test export command with --output option."""
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
-            output_path = f.name
+    @given(
+        st.lists(
+            st.tuples(st.sampled_from(["user", "assistant"]), st.text(max_size=200)),
+            max_size=12,
+        )
+    )
+    @example([("assistant", "[bold]🌍[/bold]\n" * 50), ("user", "same"), ("user", "same")])
+    def test_export_to_file(self, messages):
+        """Export generated JSONL without losing order, duplicates or Unicode."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "abc123.jsonl"
+            output = root / "report.json"
+            project = Project("-app", "/app", root, [source])
+            records = [
+                {"type": role, "message": {"content": f"({text})"}} for role, text in messages
+            ]
+            original = b"".join(json.dumps(row).encode() + b"\n" for row in records)
+            source.write_bytes(original)
+            with patch("claude_history_explorer.parser.list_projects", return_value=[project]):
+                result = CliRunner().invoke(
+                    main, ["export", "abc123", "-f", "json", "-o", str(output)]
+                )
 
-        try:
-            with patch('claude_history_explorer.cli.get_session_by_id', return_value=mock_session):
-                result = runner.invoke(main, ['export', 'abc123', '-f', 'json', '-o', output_path])
-
-                assert result.exit_code == 0
-
-                # Verify file was created
-                assert Path(output_path).exists()
-        finally:
-            Path(output_path).unlink(missing_ok=True)
+            assert result.exit_code == 0, result.output
+            data = json.loads(output.read_text(encoding="utf-8"))
+            assert data["session_id"] == source.stem
+            assert [(m["role"], m["content"]) for m in data["messages"]] == [
+                (role, f"({text})") for role, text in messages
+            ]
+            assert source.read_bytes() == original
 
     def test_export_session_not_found(self, runner):
         """Test export command when session is not found."""

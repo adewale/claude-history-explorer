@@ -1,0 +1,15 @@
+[
+  {"spec": "HistoryScan.tla", "cfg": "HistoryScan.cfg", "expect": "safety"},
+  {"spec": "HistoryScan.tla", "cfg": "HistoryScan.open.cfg", "expect": "safety"},
+  {"spec": "HistoryScan.tla", "cfg": "HistoryScan.append.cfg", "expect": "safety"},
+  {"spec": "HistoryScan.tla", "cfg": "HistoryScan.consumed.cfg"},
+  {"spec": "Output.tla", "cfg": "Output.cfg", "expect": "safety"},
+  {"spec": "Output.tla", "cfg": "Output.failure.cfg", "expect": "safety"},
+  {"spec": "Output.tla", "cfg": "Output.atomic.cfg"},
+  {"spec": "Wrapped.tla", "cfg": "Wrapped.cfg", "expect": "safety"},
+  {"spec": "Wrapped.tla", "cfg": "Wrapped.collision.cfg", "expect": "safety"},
+  {"spec": "Wrapped.tla", "cfg": "Wrapped.missing.cfg", "expect": "safety"},
+  {"spec": "Wrapped.tla", "cfg": "Wrapped.capture.cfg"},
+  {"spec": "Timeline.tla", "cfg": "Timeline.cfg", "expect": "safety"},
+  {"spec": "Timeline.tla", "cfg": "Timeline.minimum.cfg"}
+]
