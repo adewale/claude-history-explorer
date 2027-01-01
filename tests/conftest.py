@@ -10,6 +10,13 @@ PROJECT_ROOT = Path(__file__).parent.parent
 WRAPPED_WEBSITE_DIR = PROJECT_ROOT / "wrapped-website"
 
 
+@pytest.fixture(autouse=True)
+def isolate_claude_config(monkeypatch):
+    """Use each test's own home or fixture, never a developer's overrides."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_PROJECT_DIR_NAME", raising=False)
+
+
 def require_wrapped_node_deps() -> None:
     """Require TypeScript bridge dependencies, failing in CI and skipping locally."""
     if not (WRAPPED_WEBSITE_DIR / "node_modules" / "tsx").exists():

@@ -21,6 +21,17 @@ logger = logging.getLogger(__name__)
 MAX_LINE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
+def _response_key(data: dict) -> tuple[str, str] | None:
+    """Identify one response split across multiple transcript records."""
+    if data.get("type") != "assistant":
+        return None
+    message_id = data["message"].get("id")
+    if not isinstance(message_id, str) or not message_id:
+        return None
+    request = data.get("requestId")
+    return (message_id, request if isinstance(request, str) else "")
+
+
 def parse_session(file_path: Path, project_path: str = "") -> Session:
     """Parse a JSONL session file into a Session object.
 
@@ -38,24 +49,36 @@ def parse_session(file_path: Path, project_path: str = "") -> Session:
         >>> session = parse_session(Path("~/.claude/projects/-foo/abc123.jsonl"))
         >>> print(f"{session.message_count} messages")
     """
-    session_id = file_path.stem
+    session, _ = parse_session_with_size(file_path, project_path)
+    return session
+
+
+def parse_session_with_size(file_path: Path, project_path: str = "") -> tuple[Session, int]:
+    """Return the parsed session and bytes read, including skipped records.
+
+    A live log may grow between stat and open, or immediately after EOF.
+    Count each chunk in the same pass that collects messages.
+    """
     messages: list[Message] = []
+    previous_response = None
     start_time = None
     end_time = None
     slug = None
 
     lines_seen = 0
+    bytes_read = 0
     with open(file_path, "rb") as f:
-        while True:
-            raw_line = f.readline(MAX_LINE_BYTES + 1)
-            if raw_line == b"":
-                break
+        while raw_line := f.readline(MAX_LINE_BYTES + 1):
+            bytes_read += len(raw_line)
             if len(raw_line) > MAX_LINE_BYTES:
                 # Discard the remainder of the oversized physical line without
                 # ever allocating the whole line in memory.
                 while raw_line and not raw_line.endswith(b"\n"):
                     raw_line = f.readline(MAX_LINE_BYTES + 1)
+                    bytes_read += len(raw_line)
                 lines_seen += 1
+                if not raw_line:
+                    break
                 continue
 
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -64,32 +87,47 @@ def parse_session(file_path: Path, project_path: str = "") -> Session:
             lines_seen += 1
             try:
                 data = json.loads(line)
-                if not isinstance(data, dict):
-                    # A JSONL record must be an object. Other JSON values are
-                    # valid JSON, but cannot represent a Claude message.
-                    continue
-
-                # Extract metadata
-                if slug is None and "slug" in data:
-                    slug = data["slug"]
-
-                # Parse message
-                msg = Message.from_json(data)
-                if msg:
-                    messages.append(msg)
-                    if msg.timestamp:
-                        if start_time is None:
-                            start_time = msg.timestamp
-                        end_time = msg.timestamp
-
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                # Includes bad JSON, excessively long integers and deep nesting.
                 continue
+            if not isinstance(data, dict):
+                continue
+
+            candidate = data.get("slug")
+            if slug is None and isinstance(candidate, str) and candidate.strip():
+                slug = candidate
+
+            msg = Message.from_json(data)
+            if msg:
+                # Claude Code writes text and tool blocks separately, repeating
+                # response-level usage. Merge adjacent blocks, preserving tools.
+                key = _response_key(data)
+                if key is not None and key == previous_response:
+                    previous = messages[-1]
+                    previous.content = "\n".join(filter(None, (previous.content, msg.content)))
+                    previous.tool_uses.extend(msg.tool_uses)
+                    previous.token_usage = msg.token_usage or previous.token_usage
+                    if msg.timestamp is not None:
+                        if previous.timestamp is None:
+                            previous.timestamp = msg.timestamp
+                        else:
+                            if previous.block_timestamps is None:
+                                previous.block_timestamps = []
+                            previous.block_timestamps.append(msg.timestamp)
+                else:
+                    messages.append(msg)
+                previous_response = key
+                if msg.timestamp is not None:
+                    if start_time is None or msg.timestamp < start_time:
+                        start_time = msg.timestamp
+                    if end_time is None or msg.timestamp > end_time:
+                        end_time = msg.timestamp
 
     if lines_seen > 0 and not messages:
         logger.debug("No valid messages in %s (%d lines skipped)", file_path, lines_seen)
 
-    return Session(
-        session_id=session_id,
+    session = Session(
+        session_id=file_path.stem,
         project_path=project_path,
         file_path=file_path,
         messages=messages,
@@ -97,6 +135,7 @@ def parse_session(file_path: Path, project_path: str = "") -> Session:
         end_time=end_time,
         slug=slug,
     )
+    return session, bytes_read
 
 
 def get_session_by_id(
@@ -105,7 +144,8 @@ def get_session_by_id(
     """Get a specific session by ID (supports partial matches).
 
     Args:
-        session_id: Full or partial session ID to match
+        session_id: Full or partial ID, or an exact project-relative transcript
+            name without the extension to disambiguate nested agents
         project: Optional project to limit search scope
 
     Returns:
@@ -124,9 +164,17 @@ def get_session_by_id(
     exact_match = None
     prefix_match = None
     substring_match = None
+    qualified = "/" in session_id
     for proj in projects:
         for session_file in proj.session_files:
             stem = session_file.stem
+            if qualified:
+                # Compare only against discovered files, never open a user-supplied path.
+                if not session_file.is_relative_to(proj.dir_path):
+                    continue
+                stem = session_file.relative_to(proj.dir_path).with_suffix("").as_posix()
+                if stem != session_id:
+                    continue
             if stem == session_id:
                 exact_match = (session_file, proj)
                 break
@@ -139,7 +187,11 @@ def get_session_by_id(
 
     hit = exact_match or prefix_match or substring_match
     if hit:
-        return parse_session(hit[0], hit[1].path)
+        try:
+            return parse_session(hit[0], hit[1].path)
+        except OSError:
+            # Never redirect a vanished match to a different conversation.
+            return None
     return None
 
 
@@ -174,7 +226,10 @@ def search_sessions(
 
     for proj in projects:
         for session_file in proj.session_files:
-            session = parse_session(session_file, proj.path)
+            try:
+                session = parse_session(session_file, proj.path)
+            except OSError:
+                continue
             matching_messages: list[Message] = []
 
             for msg in session.messages:

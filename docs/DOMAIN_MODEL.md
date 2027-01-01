@@ -21,6 +21,7 @@ This document provides a visual overview of the Claude History Explorer's domain
                 ├── -Users-ade-myproject/          ◄── Encoded path (/ → -)
                 │       │
                 │       ├── abc123def456.jsonl     ◄── Main session file
+                │       ├── abc123def456/subagents/agent-task456.jsonl
                 │       ├── xyz789...jsonl
                 │       └── agent-task123.jsonl    ◄── Agent session (delegated task)
                 │
@@ -62,8 +63,8 @@ This document provides a visual overview of the Claude History Explorer's domain
     │  project_path: str      # Decoded project path for context                  │
     │  file_path: Path        # Path to the .jsonl file                           │
     │  messages: [Message]    # List of parsed messages                           │
-    │  start_time: datetime?  # Timestamp of first message                        │
-    │  end_time: datetime?    # Timestamp of last message                         │
+    │  start_time: datetime?  # Earliest visible message timestamp                │
+    │  end_time: datetime?    # Latest visible message timestamp                  │
     │  slug: str?             # Optional session title/summary                    │
     ├─────────────────────────────────────────────────────────────────────────────┤
     │  Properties:                                                                │
@@ -392,10 +393,10 @@ This document provides a visual overview of the Claude History Explorer's domain
 ## Key Concepts
 
 ### Storage
-- Claude Code stores all conversation history in `~/.claude/projects/`
+- The default root is `~/.claude/projects/`. [Transcript compatibility](TRANSCRIPT_COMPATIBILITY.md) describes directory overrides and supported record shapes.
 - Each project directory name is an encoded filesystem path. Unix paths look like `-Users-ade-myproject`; Windows drive-letter paths look like `C--Users-ade-myproject`; UNC paths look like `--server-share-myproject`.
 - Decoding is ambiguity-aware: the code probes existing filesystem components by re-encoding child names, then falls back to a normalized slash-separated path when the original project path is not present on the current machine.
-- Session files are JSONL format, with `agent-*` prefix indicating delegated tasks
+- Flat and nested `agent-*.jsonl` transcripts represent delegated tasks. The explorer reads nested transcripts only under `<session-id>/subagents/`.
 
 ### Core Entities
 - **Project**: A codebase directory where Claude Code was used

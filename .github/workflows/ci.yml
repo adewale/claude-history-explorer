@@ -58,6 +58,12 @@ jobs:
       - name: Test Python
         run: uv run --locked pytest -q
 
+      - name: Check the Claude Code transcript fixture through the CLI
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        env:
+          CLAUDE_CONFIG_DIR: ${{ github.workspace }}/tests/fixtures/claude-code-2.1.358
+        run: uv run --locked python scripts/smoketest_local_corpus.py
+
   wrapped-website:
     name: Wrapped website
     runs-on: ubuntu-latest

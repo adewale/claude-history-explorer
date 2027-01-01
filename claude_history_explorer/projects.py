@@ -7,6 +7,7 @@ This module provides functions to locate and list Claude Code projects:
 - find_project(): Find a specific project by name/path search
 """
 
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +28,8 @@ def get_claude_dir() -> Path:
     Returns:
         Path to ~/.claude directory
     """
-    return Path.home() / ".claude"
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(configured).expanduser() if configured else Path.home() / ".claude"
 
 
 def get_projects_dir() -> Path:
@@ -52,13 +54,20 @@ def list_projects() -> list[Project]:
         ...     print(f"{p.path}: {p.session_count} sessions")
     """
     projects_dir = get_projects_dir()
-    if not projects_dir.exists():
+    if not projects_dir.is_dir():
         return []
 
     projects = []
+    custom_name = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME")
     for item in projects_dir.iterdir():
-        if item.is_dir() and is_encoded_project_dir_name(item.name):
-            projects.append(Project.from_dir(item))
+        custom = item.name == custom_name
+        if not (custom or is_encoded_project_dir_name(item.name)):
+            continue
+        if not item.is_symlink() and item.is_dir():
+            try:
+                projects.append(Project.from_dir(item, custom_name=custom))
+            except FileNotFoundError:
+                continue  # A project may disappear after directory enumeration.
 
     # Sort by last modified. Project.last_modified is timezone-aware, so the
     # fallback must be aware too or mixed empty/non-empty project dirs crash.
@@ -68,23 +77,25 @@ def list_projects() -> list[Project]:
 
 
 def find_project(search: str) -> Project | None:
-    """Find a project by name or path substring (case-insensitive).
+    """Prefer an exact project name or path before a case-insensitive substring.
 
     Args:
         search: Partial match for project path or name
 
     Returns:
-        First matching Project, or None if not found
+        Most recent exact match, then most recent partial match, or None
 
     Example:
         >>> project = find_project("myproject")
         >>> project.path
         '/Users/foo/Documents/myproject'
     """
-    projects = list_projects()
     search_lower = search.replace("\\", "/").lower()
-
-    for project in projects:
-        if search_lower in project.path.lower() or search_lower in project.name.lower():
+    partial = None
+    for project in list_projects():
+        names = (project.path.replace("\\", "/").lower(), project.name.lower())
+        if search_lower in names:
             return project
-    return None
+        if partial is None and any(search_lower in name for name in names):
+            partial = project
+    return partial

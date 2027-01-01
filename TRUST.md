@@ -4,17 +4,20 @@ This document explains what `claude-history-explorer` reads, writes, encodes, an
 
 ## Core guarantee: history is read-only
 
-The tool **never writes to, modifies, or deletes Claude Code history files** under `~/.claude/projects/`.
+The CLI treats `~/.claude/projects/` and the projects directory under `CLAUDE_CONFIG_DIR` as read-only. It also refuses to replace the top-level `history.jsonl` prompt history in either location.
 
 Allowed writes are explicit and user-controlled:
-- `export --output`, `summary --output`, and `story --output` write the file path you provide.
+- `export --output`, `summary --output`, and `story --output` reject destinations inside either history tree, including via resolved parent paths. They also reject symbolic links, multiply linked files and non-regular files at the destination.
 - `wrapped` copies the generated URL to your clipboard by default; use `--no-copy` to disable this.
 - The Wrapped website renders a URL you open/share; the CLI itself does not contact it.
 
-Verify the history read-only behavior:
+Reports are written to a private temporary file in the destination directory, closed, then published with `os.replace`. An error before replacement leaves the old report intact. Failed lookups with `--output` exit nonzero. The last completed replacement wins, so use distinct paths to keep both reports. Replacement creates a new file with its own permissions. A hard process kill may leave a temporary file. This assumes a stable directory layout and a filesystem supporting atomic replacement. It does not guarantee durability across power loss.
+
+Run the read-only and output tests with the following commands.
 
 ```bash
 uv run --locked pytest tests/test_history.py -k "read_only" -v
+uv run --locked pytest tests/test_output_safety.py -q
 uv run --locked pytest tests/test_audit_regressions.py -q
 ```
 
@@ -47,7 +50,7 @@ The tool reads Claude Code session JSONL files:
 ~/.claude/projects/
 ├── -Users-you-project-path/
 │   ├── *.jsonl
-│   └── agent-*.jsonl
+│   └── <session-id>/subagents/agent-*.jsonl
 ```
 
 It does not read your source tree, `.env`, git history, or other dotfiles.
@@ -57,6 +60,8 @@ It does not read your source tree, `.env`, git history, or other dotfiles.
 | Field | Used for |
 |---|---|
 | `type` | user vs assistant messages |
+| `promptSource`, `isMeta` | filter system-generated user turns |
+| `message.id`, `requestId` | combine adjacent response blocks and count usage once |
 | `message.content` | `show`, `search`, exports, statistics |
 | `message.content[].tool_use` | tool names/inputs in `show`, `search`, JSON export, Wrapped tool diversity |
 | `timestamp` | duration, activity, timelines |

@@ -11,9 +11,13 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 
 from claude_history_explorer.constants import CONCURRENT_WINDOW_MINUTES
-from claude_history_explorer.models import Project
+from claude_history_explorer.models import Message, Project
 from claude_history_explorer.stats import calculate_project_stats
-from claude_history_explorer.stories import generate_project_story
+from claude_history_explorer.stories import (
+    generate_global_story,
+    generate_project_story,
+)
+from claude_history_explorer.utils import _active_duration_minutes
 from claude_history_explorer.wrapped import generate_wrapped_story_v3
 
 # Cluster some starts near the window boundary. Others can fall anywhere in 2024.
@@ -79,3 +83,39 @@ def test_reports_agree_on_a_stable_project(sessions):
     assert story.concurrent_claude_instances == max(
         sum(left <= t < left + WINDOW for t in offsets) for left in offsets
     )
+
+
+@given(st.lists(st.integers(0, 60), max_size=30))
+@example([6, 50])
+def test_subdividing_one_minute_does_not_lose_it(seconds):
+    base = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    messages = [
+        Message("user", "ok", base + timedelta(seconds=t)) for t in [0, *seconds, 60]
+    ]
+    assert _active_duration_minutes(messages) == 1
+
+
+def test_recent_activity_uses_one_instant_across_timezones(tmp_path):
+    now = datetime(2025, 1, 8, 12, tzinfo=timezone.utc)
+    projects = []
+    for name, stamp in (
+        ("recent", "2025-01-06T12:00:00Z"),
+        ("older", "2025-01-01T14:00:00+05:00"),
+    ):
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text(
+            json.dumps(
+                {"type": "user", "timestamp": stamp, "message": {"content": "ok"}}
+            ),
+            encoding="utf-8",
+        )
+        projects.append(Project(f"-{name}", f"/{name}", tmp_path, [path]))
+    with patch("claude_history_explorer.stories.datetime") as clock:
+        clock.now.side_effect = lambda tz: now.astimezone(tz)
+        for order in (projects, projects[::-1]):
+            with patch(
+                "claude_history_explorer.stories.list_projects", return_value=order
+            ):
+                assert generate_global_story().recent_activity == [
+                    (now - timedelta(days=2), "Recent")
+                ]

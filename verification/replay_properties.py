@@ -1,4 +1,4 @@
-"""Shrink examples of two reporting errors, using only in-memory inputs."""
+"""Look for regressions of two reporting errors, using only in-memory inputs."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -49,19 +49,24 @@ def report(label, inputs, actual, expected):
         )
     except NoSuchExample:
         print(f"{label} — no counterexample found within the search budget")
+        return True
     else:
         print(
             f"{label} {example} — expected {expected(example)}, observed {actual(example)}"
         )
+        return False
 
 
 if __name__ == "__main__":
     # One project, ample event budget, arbitrary traversal order.
     days = st.lists(st.integers(1, 31), min_size=1, max_size=10)
-    report("New project day for days", days, new_project_day, min)
+    dates_ok = report("New project day for days", days, new_project_day, min)
 
     # Every possible subdivision of this one-minute span is below the idle cap.
     seconds = st.lists(st.integers(1, 59), max_size=10).map(
         lambda s: [0, *sorted(s), 60]
     )
-    report("Active minutes for seconds", seconds, active_minutes, lambda _: 1)
+    minutes_ok = report(
+        "Active minutes for seconds", seconds, active_minutes, lambda _: 1
+    )
+    raise SystemExit(0 if dates_ok and minutes_ok else 1)

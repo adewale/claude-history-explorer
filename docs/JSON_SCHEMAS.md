@@ -24,6 +24,7 @@ This document describes the JSON output formats for commands that emit JSON (`--
 {
   "total_projects": 4,
   "total_sessions": 67,
+  "skipped_sessions": 0,
   "total_messages": 4701,
   "total_user_messages": 375,
   "total_duration_minutes": 17094,
@@ -38,6 +39,7 @@ This document describes the JSON output formats for commands that emit JSON (`--
     {
       "path": "/Users/foo/Documents/project1",
       "sessions": 15,
+      "skipped_sessions": 0,
       "messages": 1480,
       "size_mb": 9.85,
       "duration_str": "63h 24m",
@@ -53,12 +55,13 @@ This document describes the JSON output formats for commands that emit JSON (`--
 | Field | Type | Description |
 |-------|------|-------------|
 | `total_projects` | integer | Number of Claude Code projects |
-| `total_sessions` | integer | Sum of all session files |
+| `total_sessions` | integer | Successfully read files across projects, including empty files |
+| `skipped_sessions` | integer | Discovered session files that failed to open or read |
 | `total_messages` | integer | Sum of all messages (user + assistant) |
 | `total_user_messages` | integer | Sum of user messages only |
 | `total_duration_minutes` | integer | Total development time in minutes |
 | `total_duration_str` | string | Human-readable duration (e.g., "284h 54m") |
-| `total_size_mb` | float | Total storage used in megabytes |
+| `total_size_mb` | float | Megabytes read from those successful scans, including discarded lines |
 | `avg_sessions_per_project` | float | Mean sessions per project |
 | `avg_messages_per_session` | float | Mean messages per session |
 | `most_active_project` | string | Path of project with most messages |
@@ -71,7 +74,8 @@ This document describes the JSON output formats for commands that emit JSON (`--
 | Field | Type | Description |
 |-------|------|-------------|
 | `path` | string | Decoded project path |
-| `sessions` | integer | Number of sessions |
+| `sessions` | integer | Successfully read session files |
+| `skipped_sessions` | integer | Discovered session files that failed to open or read |
 | `messages` | integer | Total messages |
 | `size_mb` | float | Storage in megabytes |
 | `duration_str` | string | Human-readable total duration |
@@ -88,6 +92,7 @@ This document describes the JSON output formats for commands that emit JSON (`--
 {
   "project_path": "/Users/foo/Documents/myproject",
   "total_sessions": 21,
+  "skipped_sessions": 0,
   "total_messages": 1701,
   "total_user_messages": 96,
   "total_duration_minutes": 5397,
@@ -108,12 +113,13 @@ This document describes the JSON output formats for commands that emit JSON (`--
 | Field | Type | Description |
 |-------|------|-------------|
 | `project_path` | string | Decoded project path |
-| `total_sessions` | integer | Number of session files |
+| `total_sessions` | integer | Successfully read session files, equal to `main_sessions + agent_sessions` |
+| `skipped_sessions` | integer | Discovered session files that failed to open or read |
 | `total_messages` | integer | Sum of all messages |
 | `total_user_messages` | integer | Sum of user messages only |
 | `total_duration_minutes` | integer | Total time in minutes |
 | `total_duration_str` | string | Human-readable duration |
-| `agent_sessions` | integer | Count of `agent-*.jsonl` files |
+| `agent_sessions` | integer | Count of flat and nested `agent-*.jsonl` transcripts |
 | `main_sessions` | integer | Count of non-agent sessions |
 | `total_size_mb` | float | Storage in megabytes |
 | `avg_messages_per_session` | float | Mean messages per session |

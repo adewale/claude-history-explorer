@@ -16,10 +16,13 @@ Commands:
 """
 
 import json
+import os
 import re
+import stat
 import sys
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import click
 from rich.console import Console
@@ -84,39 +87,63 @@ console = Console()
 
 
 def _sanitize_output_path(output: str) -> Path:
-    """Sanitize output file path to prevent directory traversal attacks.
-
-    Validates that relative paths don't escape the current working directory
-    using parent directory references (e.g., ../../../etc/passwd).
-
-    Args:
-        output: The user-provided output file path
-
-    Returns:
-        Sanitized Path object
-
-    Raises:
-        click.ClickException: If relative path contains directory traversal
-    """
+    """Resolve output directories, keeping relative destinations inside the cwd."""
     path = Path(output)
-
-    # For relative paths, check for parent directory traversal.
-    # Use Path.relative_to rather than string-prefix checks so sibling paths like
-    # ../project2 are not mistaken for children of ../project.
-    if not path.is_absolute():
-        try:
-            cwd = Path.cwd().resolve()
-            resolved = (cwd / path).resolve()
-            resolved.relative_to(cwd)
-        except ValueError:
+    try:
+        # Resolve the parent once. Never follow a link at the destination itself.
+        target = path.parent.resolve(strict=True) / path.name
+        if not path.is_absolute() and not target.is_relative_to(Path.cwd()):
             raise click.ClickException(
                 f"Path escapes current directory: {output}\n"
                 "Use a path within the current directory."
             )
-        except OSError as e:
-            raise click.ClickException(f"Invalid output path: {output} ({e})")
 
-    return path
+        for root in {get_projects_dir(), Path.home() / ".claude" / "projects"}:
+            # Check both spellings and directory identity on case-insensitive disks.
+            prompts = root.parent.resolve() / "history.jsonl"
+            if (
+                path.absolute().is_relative_to(root.absolute())
+                or target.is_relative_to(root.resolve())
+                or (root.exists() and any(p.samefile(root) for p in target.parents))
+                or target == prompts
+                or (prompts.exists() and target.exists() and target.samefile(prompts))
+            ):
+                raise click.ClickException(f"Cannot write into Claude history: {output}")
+
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            pass  # A new report.
+        else:
+            # A hard link could alias a session outside the apparent output tree.
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise click.ClickException(
+                    f"Output must be a regular file without symbolic or hard links: {output}"
+                )
+        return target if path.is_absolute() else target.relative_to(Path.cwd())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(f"Invalid output path: {output} ({exc})") from exc
+
+
+def _write_report(output: str, content: str) -> None:
+    """Publish a complete UTF-8 report or leave the previous file untouched."""
+    target = _sanitize_output_path(output)
+    staged = None
+    try:
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=target.parent, delete=False
+            ) as stream:
+                staged = Path(stream.name)
+                stream.write(content)
+            # Close before replacing for Windows and to surface buffered write errors.
+            os.replace(staged, target)
+            staged = None
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"Cannot write report to {output}: {exc}") from exc
 
 
 def format_datetime(dt: datetime | None, fallback: str = "unknown") -> str:
@@ -345,7 +372,10 @@ def sessions(project_search: str, limit: int, head: bool, tail: bool, example: b
     session_files = project.session_files[-limit:] if tail else project.session_files[:limit]
 
     for session_file in session_files:
-        session = parse_session(session_file, project.path)
+        try:
+            session = parse_session(session_file, project.path)
+        except OSError:
+            continue
         slug = truncate(session.slug, SLUG_DISPLAY_LIMIT) if session.slug else ""
 
         table.add_row(
@@ -408,7 +438,7 @@ def show(session_id: str, project: str, limit: int, head: bool, tail: bool, raw:
                 "timestamp": msg.timestamp.isoformat() if msg.timestamp else None,
                 "tool_uses": msg.tool_uses,
             }
-            console.print(json.dumps(output, indent=2))
+            click.echo(json.dumps(output))
         return
 
     console.print(
@@ -444,14 +474,14 @@ def show(session_id: str, project: str, limit: int, head: bool, tail: bool, raw:
                 content = truncate(
                     content,
                     MESSAGE_DISPLAY_LIMIT,
-                    "\n\n[dim]... (truncated, use --raw for full content)[/dim]",
+                    "\n\n... (truncated, use --raw for full content)",
                 )
-            console.print(content)
+            console.print(content, markup=False, emoji=False)
 
         # Show tool uses
         if msg.tool_uses:
             for tool in msg.tool_uses:
-                console.print(f"\n[yellow]Tool: {tool['name']}[/yellow]")
+                console.print(f"\nTool: {tool['name']}", style="yellow", markup=False, emoji=False)
                 if tool.get("input"):
                     input_preview = json.dumps(tool["input"], indent=2)
                     input_preview = truncate(
@@ -508,7 +538,7 @@ def search(
         console.print("\nUse 'claude-history projects' to see available projects.")
         return
 
-    console.print(f"[bold]Searching for:[/bold] {pattern}")
+    console.print(f"Searching for: {pattern}", markup=False, emoji=False)
     if proj:
         console.print(f"[bold]In project:[/bold] {proj.path}")
     console.print()
@@ -543,9 +573,9 @@ def search(
                         snippet = "..." + snippet
                     if end < len(content):
                         snippet = snippet + "..."
-                    console.print(f"  {snippet}")
                 else:
-                    console.print(f"  {truncate(content, SEARCH_TRUNCATION_LIMIT)}")
+                    snippet = truncate(content, SEARCH_TRUNCATION_LIMIT)
+                console.print(f"  {snippet}", markup=False, emoji=False)
 
             console.print()
             results_count += 1
@@ -581,17 +611,23 @@ def export(
         show_examples("export")
         return
     if not session_id:
+        if output:
+            raise click.ClickException("Missing argument SESSION_ID")
         console.print("[red]Error: Missing argument 'SESSION_ID'[/red]")
         console.print("Use --example to see usage examples.")
         return
     proj = find_project(project) if project else None
     if project and proj is None:
+        if output:
+            raise click.ClickException(f"No project found matching '{project}'")
         console.print(f"[red]No project found matching '{project}'[/red]")
         console.print("\nUse 'claude-history projects' to see available projects.")
         return
     session = get_session_by_id(session_id, proj)
 
     if not session:
+        if output:
+            raise click.ClickException(f"No session found matching '{session_id}'")
         console.print(f"[red]No session found matching '{session_id}'[/red]")
         return
 
@@ -671,12 +707,10 @@ def export(
         result = "\n".join(lines)
 
     if output:
-        safe_path = _sanitize_output_path(output)
-        with open(safe_path, "w", encoding="utf-8") as f:
-            f.write(result)
-        console.print(f"[green]Exported to {safe_path}[/green]")
+        _write_report(output, result)
+        console.print(f"Exported to {output}", style="green", markup=False)
     else:
-        console.print(result)
+        click.echo(result)
 
 
 @main.command()
@@ -737,6 +771,8 @@ def summary(project: str, output_format: str, output: str, show_worktype: bool, 
         if project:
             proj = find_project(project)
             if not proj:
+                if output:
+                    raise click.ClickException(f"No project found matching '{project}'")
                 console.print(f"[red]No project found matching '{project}'[/red]")
                 return
             project_stats = calculate_project_stats(proj)
@@ -746,14 +782,14 @@ def summary(project: str, output_format: str, output: str, show_worktype: bool, 
             summary_text = _generate_global_summary(global_stats, output_format, show_worktype)
 
         if output:
-            safe_path = _sanitize_output_path(output)
-            with open(safe_path, "w", encoding="utf-8") as f:
-                f.write(summary_text)
-            console.print(f"[green]Summary written to {safe_path}[/green]")
+            _write_report(output, summary_text)
+            console.print(f"Summary written to {output}", style="green", markup=False)
         else:
             console.print(summary_text)
 
     except ValueError as e:
+        if output:
+            raise click.ClickException(str(e)) from e
         console.print(f"[red]{e}[/red]")
 
 
@@ -780,6 +816,8 @@ def story(project: str, output_format: str, output: str, example: bool):
         if project:
             proj = find_project(project)
             if not proj:
+                if output:
+                    raise click.ClickException(f"No project found matching '{project}'")
                 console.print(f"[red]No project found matching '{project}'[/red]")
                 return
 
@@ -790,14 +828,14 @@ def story(project: str, output_format: str, output: str, example: bool):
             story_text = _format_global_story(story_data, output_format)
 
         if output:
-            safe_path = _sanitize_output_path(output)
-            with open(safe_path, "w", encoding="utf-8") as f:
-                f.write(story_text)
-            console.print(f"[green]Story written to {safe_path}[/green]")
+            _write_report(output, story_text)
+            console.print(f"Story written to {output}", style="green", markup=False)
         else:
             console.print(story_text)
 
     except ValueError as e:
+        if output:
+            raise click.ClickException(str(e)) from e
         console.print(f"[red]{e}[/red]")
 
 
@@ -823,13 +861,15 @@ def info(example: bool):
 
     if projects_dir.exists():
         all_projects = list_projects()
-        total_sessions = sum(p.session_count for p in all_projects)
-
-        # Calculate total size
+        total_sessions = 0
         total_size = 0
         for proj in all_projects:
             for f in proj.session_files:
-                total_size += f.stat().st_size
+                try:
+                    total_size += f.stat().st_size
+                except OSError:
+                    continue
+                total_sessions += 1
 
         size_mb = total_size / (1024 * 1024)
 
@@ -845,6 +885,7 @@ def _display_project_stats(stats: ProjectStats, output_format: str, show_worktyp
         data = {
             "project_path": stats.project.path,
             "total_sessions": stats.total_sessions,
+            "skipped_sessions": stats.skipped_sessions,
             "total_messages": stats.total_messages,
             "total_user_messages": stats.total_user_messages,
             "total_duration_minutes": stats.total_duration_minutes,
@@ -861,10 +902,12 @@ def _display_project_stats(stats: ProjectStats, output_format: str, show_worktyp
         if show_worktype:
             data["work_type"] = stats.work_type
             data["work_type_name"] = get_work_type_name(stats.work_type)
-        console.print(json.dumps(data, indent=2))
+        click.echo(json.dumps(data, indent=2))
         return
 
     # Table format
+    if stats.skipped_sessions:
+        console.print(f"Skipped {stats.skipped_sessions} unreadable sessions", style="yellow")
     worktype_line = ""
     if show_worktype:
         worktype_line = f"[bold]Work Type:[/bold] {get_work_type_name(stats.work_type)}\n"
@@ -891,6 +934,7 @@ def _display_global_stats(stats: GlobalStats, output_format: str, show_worktype:
         data = {
             "total_projects": stats.total_projects,
             "total_sessions": stats.total_sessions,
+            "skipped_sessions": stats.skipped_sessions,
             "total_messages": stats.total_messages,
             "total_user_messages": stats.total_user_messages,
             "total_duration_minutes": stats.total_duration_minutes,
@@ -907,6 +951,7 @@ def _display_global_stats(stats: GlobalStats, output_format: str, show_worktype:
                 {
                     "path": p.project.path,
                     "sessions": p.total_sessions,
+                    "skipped_sessions": p.skipped_sessions,
                     "messages": p.total_messages,
                     "size_mb": p.total_size_mb,
                     "duration_str": p.total_duration_str,
@@ -915,10 +960,12 @@ def _display_global_stats(stats: GlobalStats, output_format: str, show_worktype:
                 for p in stats.projects
             ],
         }
-        console.print(json.dumps(data, indent=2))
+        click.echo(json.dumps(data, indent=2))
         return
 
     # Overview panel
+    if stats.skipped_sessions:
+        console.print(f"Skipped {stats.skipped_sessions} unreadable sessions", style="yellow")
     console.print(
         Panel(
             f"[bold]Total Projects:[/bold] {stats.total_projects}\n"
@@ -1269,7 +1316,7 @@ def _format_project_story(story: ProjectStory, format_type: str) -> str:
         # Add concurrent usage if significant
         if story.concurrent_claude_instances > 1:
             lines.append(
-                f"🔀 Used up to {story.concurrent_claude_instances} Claude instances in parallel"
+                f"🔀 Estimated peak of {story.concurrent_claude_instances} Claude instances based on session starts"
             )
 
         lines.extend(
@@ -1326,7 +1373,7 @@ def _format_project_story(story: ProjectStory, format_type: str) -> str:
         if story.concurrent_claude_instances > 1:
             lines.append("")
             lines.append(
-                f"🔀 **Parallel Workflow**: Used up to {story.concurrent_claude_instances} Claude instances simultaneously"
+                f"🔀 Estimated peak of {story.concurrent_claude_instances} Claude instances based on session starts"
             )
 
         return "\n".join(lines)
@@ -1383,7 +1430,7 @@ def _format_project_story(story: ProjectStory, format_type: str) -> str:
             lines.extend(
                 [
                     "🔀 Parallel Workflow:",
-                    f"   Max concurrent instances: {story.concurrent_claude_instances}",
+                    f"   Estimated peak based on session starts: {story.concurrent_claude_instances}",
                     f"   Pattern: {'Heavy multi-tasking' if story.concurrent_claude_instances > 3 else 'Moderate parallelism'}",
                     "",
                 ]
@@ -1531,7 +1578,7 @@ def wrapped(year: int, name: str, raw: bool, no_copy: bool, decode: str, example
 
     # Early January suggestion
     now = dt.datetime.now()
-    if now.month == 1 and now.day <= 7 and year == now.year:
+    if not raw and now.month == 1 and now.day <= 7 and year == now.year:
         # Check if previous year has more data
         try:
             prev_story = generate_wrapped_story_v3(year - 1, name)
@@ -1552,7 +1599,7 @@ def wrapped(year: int, name: str, raw: bool, no_copy: bool, decode: str, example
         return
 
     if raw:
-        console.print_json(data=story.to_dict())
+        click.echo(json.dumps(story.to_dict(), indent=2))
         return
 
     # Generate URL

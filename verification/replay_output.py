@@ -1,17 +1,18 @@
-"""Replay two overlapping CLI exports and emit the Output.tla trace as JSONL."""
+"""Replay overlapping CLI exports and emit JSONL for Output.atomic.cfg."""
 
 import json
+import os
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from unittest.mock import patch
 
-from claude_history_explorer import cli, projects
+from claude_history_explorer import cli
 
 
 def replay(root: Path) -> None:
-    project = root / "-demo"
-    project.mkdir()
+    project = root / ".claude" / "projects" / "-demo"
+    project.mkdir(parents=True)
     for name, content in (("short", "OK"), ("long", "L" * 700)):
         record = {
             "type": "user",
@@ -29,21 +30,20 @@ def replay(root: Path) -> None:
         cli.main(args, standalone_mode=False)
         return target.read_bytes()
 
-    with (
-        patch.object(projects, "get_projects_dir", return_value=root),
-        patch.object(cli.console, "print"),
-    ):
+    env = {
+        "HOME": str(root),
+        "USERPROFILE": str(root),
+        "CLAUDE_CONFIG_DIR": str(root / ".claude"),
+    }
+    with patch.dict(os.environ, env), patch.object(cli.console, "print"):
         # Measure both intact outputs before forcing the interleaving.
         short, long = export("short"), export("long")
-        hybrid = short + long[len(short) :]
-        assert hybrid not in (short, long)
+        assert len(short) < len(long)
         target.write_bytes(b"previous")
         blocks = {
             b"previous": ["old"],
-            b"": [],
             short: ["S"],
             long: ["L", "L"],
-            hybrid: ["S", "L"],
         }
         phase = {"short": "ready", "long": "ready"}
         order = iter(phase)
@@ -60,20 +60,21 @@ def replay(root: Path) -> None:
         @contextmanager
         def interleave(*args, **kwargs):
             writer = next(order)
-            with open(*args, **kwargs) as handle:
+            with NamedTemporaryFile(*args, **kwargs) as handle:
+                assert target.read_bytes() == b"previous"
                 observe("Open", writer)
                 if writer == "short":
-                    # The short writer already has its own handle at offset zero.
+                    # Keep the first staging file open while the long export publishes.
                     published = export("long")
                     assert published == long
+                    observe("Publish", "long")
                 yield handle
-            observe("Publish", writer)
 
         observe()
-        with patch.object(cli, "open", interleave, create=True):
+        with patch.object(cli, "NamedTemporaryFile", interleave):
             result = export("short")
-            if result != hybrid:
-                raise RuntimeError("The mixed output did not reproduce")
+            assert result == short
+            observe("Publish", "short")
         print("\n".join(trace))
 
 
