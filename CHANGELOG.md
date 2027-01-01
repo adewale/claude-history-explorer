@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Protected the default and configured history directories from report writes. Export, summary and story now replace files atomically and fail on missing inputs when writing to a file.
+- Added nested subagent discovery, combined split assistant responses to count usage once, and preserved literal message text and machine-readable output.
+- Counted sessions and bytes from the same read and added `skipped_sessions` to stats. Corrected activity timing, Wrapped project identity, session fingerprints, timeline priorities and Unicode name validation.
+
 ### Changed
 - CI now blocks only on high/critical advisories in the Wrapped website's production dependencies (`npm audit --omit=dev --audit-level=high`). The full `npm audit` (all severities, dev dependencies included) no longer runs in CI, so a newly published advisory in a dev-only tool no longer turns every PR red; run it locally when bumping dependencies.
 - Missing golden-URL or schema-alignment fixtures now fail the test run in CI instead of silently skipping those suites (they still skip locally, like the other bridge prerequisites).

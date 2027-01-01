@@ -12,8 +12,10 @@ import binascii
 import math
 import re
 from bisect import bisect_right
-from collections import Counter, defaultdict
+from collections import defaultdict
+from collections.abc import Iterable
 from datetime import date, datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from .models import (
     Session,
     SessionInfoV3,
     WrappedStoryV3,
+    is_agent_session,
 )
 from .parser import parse_session
 from .projects import list_projects
@@ -315,7 +318,7 @@ def compute_project_cooccurrence(
 
     # Sort by weight and limit
     edges = [(a, b, count) for (a, b), count in cooccurrence.items()]
-    edges.sort(key=lambda x: x[2], reverse=True)
+    edges.sort(key=lambda edge: (-edge[2], edge[0], edge[1]))
     return edges[:max_edges]
 
 
@@ -334,36 +337,35 @@ def detect_timeline_events(
         (4 elements per event, -1 for missing optional values)
     """
     proj_to_idx = {name: i for i, name in enumerate(project_names)}
-    events: list[list] = []
-
-    # Group by day of year
     messages_by_day: dict[int, int] = defaultdict(int)
-    projects_first_day: dict[str, int] = {}
-
+    projects_first_day: dict[int, int] = {}
     for s in sessions:
         if not s.start_time or s.start_time.year != year:
             continue
 
-        day_of_year = s.start_time.timetuple().tm_yday
-        messages_by_day[day_of_year] += s.message_count
+        day = s.start_time.timetuple().tm_yday
+        messages_by_day[day] += s.message_count
+        if s.project_name in proj_to_idx:
+            idx = proj_to_idx[s.project_name]
+            projects_first_day[idx] = min(day, projects_first_day.get(idx, day))
 
-        if s.project_name and s.project_name not in projects_first_day:
-            projects_first_day[s.project_name] = day_of_year
-
-    if not messages_by_day:
+    if not messages_by_day or max_events <= 0:
         return []
 
-    # === PEAK DAY (highest priority) ===
-    peak_day = max(messages_by_day.keys(), key=lambda d: messages_by_day[d])
-    events.append([peak_day, EVENT_TYPE_INDICES["peak_day"], messages_by_day[peak_day], -1])
+    # Spend the event budget in priority order. Wire type numbers are stable
+    # identifiers, not priorities. For tied peaks prefer the earliest day.
+    active_days = sorted(messages_by_day)
+    peak_day = max(active_days, key=messages_by_day.__getitem__)
+    events = [[peak_day, EVENT_TYPE_INDICES["peak_day"], messages_by_day[peak_day], -1]]
 
-    # === MILESTONES ===
     cumulative = 0
     milestone_idx = 0
-    for day in sorted(messages_by_day.keys()):
+    runs: list[tuple[int, int]] = []
+    for day in active_days:
         cumulative += messages_by_day[day]
         while (
-            milestone_idx < len(MILESTONE_VALUES)
+            len(events) < max_events
+            and milestone_idx < len(MILESTONE_VALUES)
             and cumulative >= MILESTONE_VALUES[milestone_idx]
         ):
             events.append(
@@ -371,54 +373,32 @@ def detect_timeline_events(
             )
             milestone_idx += 1
 
-    # === STREAKS AND GAPS ===
-    active_days = sorted(messages_by_day.keys())
-    if len(active_days) > 0:
-        streak_start = active_days[0]
-        streak_length = 1
+        if runs and day == runs[-1][1] + 1:
+            runs[-1] = (runs[-1][0], day)
+        else:
+            runs.append((day, day))
 
-        for i in range(1, len(active_days)):
-            gap = active_days[i] - active_days[i - 1]
+    # A streak or gap must fit as a pair. A lone remaining slot can still
+    # carry a new project event.
+    for start, end in runs:
+        length = end - start + 1
+        if length >= 5 and len(events) + 2 <= max_events:
+            events.append([start, EVENT_TYPE_INDICES["streak_start"], -1, -1])
+            events.append([end, EVENT_TYPE_INDICES["streak_end"], length, -1])
 
-            if gap == 1:
-                streak_length += 1
-            else:
-                # End of streak
-                if streak_length >= 5:
-                    events.append([streak_start, EVENT_TYPE_INDICES["streak_start"], -1, -1])
-                    events.append(
-                        [active_days[i - 1], EVENT_TYPE_INDICES["streak_end"], streak_length, -1]
-                    )
+    for (_, end), (start, _) in pairwise(runs):
+        gap = start - end
+        if gap >= 7 and len(events) + 2 <= max_events:
+            events.append([end, EVENT_TYPE_INDICES["gap_start"], -1, -1])
+            events.append([start, EVENT_TYPE_INDICES["gap_end"], gap, -1])
 
-                # Gap detection
-                if gap >= 7:
-                    events.append([active_days[i - 1], EVENT_TYPE_INDICES["gap_start"], -1, -1])
-                    events.append([active_days[i], EVENT_TYPE_INDICES["gap_end"], gap, -1])
+    for day, idx in sorted((day, idx) for idx, day in projects_first_day.items()):
+        if len(events) >= max_events:
+            break
+        events.append([day, EVENT_TYPE_INDICES["new_project"], -1, idx])
 
-                streak_start = active_days[i]
-                streak_length = 1
-
-        # Final streak check
-        if streak_length >= 5:
-            events.append([streak_start, EVENT_TYPE_INDICES["streak_start"], -1, -1])
-            events.append([active_days[-1], EVENT_TYPE_INDICES["streak_end"], streak_length, -1])
-
-    # === NEW PROJECT EVENTS (lowest priority) ===
-    for project, day in projects_first_day.items():
-        if project in proj_to_idx:
-            events.append([day, EVENT_TYPE_INDICES["new_project"], -1, proj_to_idx[project]])
-
-    # Sort by day, then by priority (lower type index = higher priority)
-    events.sort(key=lambda e: (e[0], e[1]))
-
-    # Limit to max_events, keeping highest priority
-    if len(events) > max_events:
-        # Re-sort by priority, take top N, then re-sort by day
-        events.sort(key=lambda e: e[1])
-        events = events[:max_events]
-        events.sort(key=lambda e: e[0])
-
-    return events
+    # Stable sorting keeps the priority order on a shared day.
+    return sorted(events, key=lambda event: event[0])
 
 
 def compute_session_fingerprint(session: Session) -> list[int]:
@@ -505,49 +485,54 @@ def get_top_session_fingerprints(
         List of fingerprint arrays: [duration, messages, is_agent, hour, weekday, project_idx, fp0..fp7]
         (14 elements per fingerprint for compact encoding)
     """
+    # Preserve the file/session mapping API for callers with existing data.
+    sources = ((info, session_file_map.get(info.session_id)) for info in sessions)
+    return _rank_fingerprints(sources, project_names, limit)
+
+
+def _rank_fingerprints(
+    sources: Iterable[tuple[SessionInfoV3, bytes | Session | Path | None]],
+    project_names: list[str],
+    limit: int = MAX_SESSION_FINGERPRINTS,
+) -> list[list]:
+    """Select by significance and keep the source paired with its metadata."""
     proj_to_idx = {name: i for i, name in enumerate(project_names)}
-
-    # Score sessions by significance (messages * sqrt(duration))
     scored = []
-    for s in sessions:
-        if s.project_name in proj_to_idx:
-            score = s.message_count * (
-                s.duration_minutes**0.5 if s.duration_minutes > 0 else 1
-            )
-            scored.append((score, s))
-
-    scored.sort(reverse=True, key=lambda x: x[0])
+    for info, source in sources:
+        if info.project_name in proj_to_idx:
+            score = info.message_count * math.sqrt(max(1, info.duration_minutes))
+            scored.append((score, info, source))
+    scored.sort(reverse=True, key=lambda item: item[0])
 
     fingerprints = []
-    for _, info in scored[:limit]:
-        # Load full session if available
-        fp = [25, 50, 75, 100, 50, 10, 30, 20]  # Default fallback (quantized 0-100)
+    for _, info, source in scored[:limit]:
+        if isinstance(source, bytes):
+            fp = list(source)
+        else:
+            # Only callers of the legacy mapping API may need a second read.
+            fp = [0] * 8
+            if source is not None:
+                try:
+                    session = (
+                        source
+                        if isinstance(source, Session)
+                        else parse_session(source, info.project_path)
+                    )
+                    fp = compute_session_fingerprint(session)
+                except (OSError, ValueError, KeyError):
+                    pass
 
-        if info.session_id in session_file_map:
-            try:
-                session_or_path = session_file_map[info.session_id]
-                full_session = (
-                    session_or_path
-                    if isinstance(session_or_path, Session)
-                    else parse_session(session_or_path, info.project_path)
-                )
-                fp = compute_session_fingerprint(full_session)
-            except (OSError, ValueError, KeyError):
-                pass  # Use default fingerprint on parse/compute error
-
-        # Compact array format: [duration, messages, is_agent, hour, weekday, project_idx, fp0..fp7]
         fingerprints.append(
             [
                 info.duration_minutes,
                 info.message_count,
-                1 if info.is_agent else 0,  # Boolean as int for compact encoding
+                int(info.is_agent),
                 info.start_time.hour if info.start_time else 0,
                 info.start_time.weekday() if info.start_time else 0,
-                proj_to_idx.get(info.project_name, 0),
+                proj_to_idx[info.project_name],
+                *fp,
             ]
-            + fp
-        )  # Flatten fp array into the main array
-
+        )
     return fingerprints
 
 
@@ -870,16 +855,19 @@ def compute_streak_stats(active_dates: set[date], year: int) -> list[int]:
 
 
 def _project_display_names(projects: list[Project]) -> dict[str, str]:
-    """Build stable unique display names while preserving short names when unique."""
-    base_counts = Counter(project.basename for project in projects)
-    seen: dict[str, int] = defaultdict(int)
+    """Assign bounded, unique wire labels independently of discovery order."""
     labels: dict[str, str] = {}
-    for project in projects:
-        base = project.basename
-        seen[base] += 1
-        labels[project.path] = (
-            base if base_counts[base] == 1 or seen[base] == 1 else f"{base} ({seen[base]})"
-        )
+    used: set[str] = set()
+    for project in sorted(projects, key=lambda p: p.name):
+        base = project.basename[:MAX_PROJECT_NAME_LENGTH]
+        label = base
+        number = 1
+        while label in used:
+            number += 1
+            suffix = f" ({number})"
+            label = base[: MAX_PROJECT_NAME_LENGTH - len(suffix)] + suffix
+        labels[project.name] = label
+        used.add(label)
     return labels
 
 
@@ -903,8 +891,7 @@ def generate_wrapped_story_v3(
         raise ValueError(f"Claude Code didn't exist in {year}")
 
     # Collect target-year sessions with project info
-    year_sessions: list[SessionInfoV3] = []
-    session_file_map: dict[str, Path | Session] = {}  # For fingerprint computation
+    scanned: list[tuple[SessionInfoV3, bytes]] = []
 
     # Also collect message lengths, tools, and token usage for the target year
     all_message_lengths: list[int] = []
@@ -921,20 +908,24 @@ def generate_wrapped_story_v3(
     }
 
     projects = list_projects()
-    project_labels = _project_display_names(projects)
     for project in projects:
-        project_label = project_labels[project.path]
         for session_file in project.session_files:
-            session = parse_session(session_file, project.path)
-            is_agent = session_file.name.startswith("agent-")
+            try:
+                session = parse_session(session_file, project.path)
+            except OSError:
+                # Skip files that disappear or become unreadable mid-scan.
+                continue
+            # The encoded directory name is unique. Decoded paths and short
+            # display labels can collide, so use those only for presentation.
             info = SessionInfoV3.from_session_with_project(
-                session, is_agent, project_label, project.path
+                session, is_agent_session(session_file), project.name, project.path
             )
             if info is None or not info.start_time or info.start_time.year != year:
                 continue
 
-            year_sessions.append(info)
-            session_file_map[session.session_id] = session_file
+            # Keep eight bytes alongside the exact metadata they describe.
+            # Reopening by session ID can read a newer or unrelated transcript.
+            scanned.append((info, bytes(compute_session_fingerprint(session))))
 
             for msg in session.messages:
                 if msg.content:
@@ -961,8 +952,9 @@ def generate_wrapped_story_v3(
                             )
                         token_stats["models"][model_short] += tu.total_tokens
 
-    if not year_sessions:
+    if not scanned:
         raise ValueError(f"No Claude Code activity found for {year}")
+    year_sessions = [info for info, _ in scanned]
 
     # Group by project for the year
     year_project_sessions: dict[str, list[SessionInfoV3]] = defaultdict(list)
@@ -984,7 +976,7 @@ def generate_wrapped_story_v3(
 
         project_stats.append(
             ProjectStatsV3(
-                name=proj_name[:MAX_PROJECT_NAME_LENGTH],
+                name=proj_name,
                 path=sessions[0].project_path if sessions else "",
                 message_count=messages,
                 agent_sessions=agent_count,
@@ -1036,11 +1028,12 @@ def generate_wrapped_story_v3(
     )
 
     # Project data for tp array (compact format: [name, messages, hours, days, sessions, agent_ratio])
+    project_labels = _project_display_names(projects)
     tp_data = []
     for p in top_projects:
         tp_data.append(
             [
-                p.name,
+                project_labels[p.name],
                 p.message_count,
                 p.hours,  # Already integer
                 p.days_active,
@@ -1056,9 +1049,7 @@ def generate_wrapped_story_v3(
     events = detect_timeline_events(year_sessions, project_names, year)
 
     # Session fingerprints
-    fingerprints = get_top_session_fingerprints(
-        year_sessions, session_file_map, project_names
-    )
+    fingerprints = _rank_fingerprints(scanned, project_names)
 
     # Longest session
     session_durations = [

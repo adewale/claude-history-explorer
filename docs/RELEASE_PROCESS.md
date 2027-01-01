@@ -60,6 +60,8 @@ cd ..
 
 If `scripts/smoketest_local_corpus.py` cannot run because no local Claude corpus exists, note that explicitly in the release notes instead of claiming it passed.
 
+When checking a new Claude Code version on Linux, run `uv run --locked python scripts/check_claude_writer.py` with that version on PATH. Record the version and result separately from the private corpus check. See [transcript compatibility](TRANSCRIPT_COMPATIBILITY.md) for the synthetic scenario and its limits.
+
 ## 4. Build artifacts
 
 ```bash

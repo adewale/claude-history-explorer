@@ -51,12 +51,13 @@ Several agents (OpenCode, Aider, Continue.dev) would be relatively easy to add. 
 
 ## Where does Claude Code store its history?
 
-Claude Code stores conversation history in:
+Claude Code stores transcripts under `~/.claude/projects/` by default. If you use `CLAUDE_CONFIG_DIR` or `CLAUDE_CODE_PROJECT_DIR_NAME`, run the explorer with the same settings. See [transcript compatibility](docs/TRANSCRIPT_COMPATIBILITY.md) for verified versions and local checks.
 
 ```
 ~/.claude/projects/
 ├── -Users-username-path-to-project1/
 │   ├── session-id-1.jsonl
+│   ├── session-id-1/subagents/agent-abc.jsonl
 │   ├── session-id-2.jsonl
 │   └── agent-xyz.jsonl
 ├── -Users-username-path-to-project2/
@@ -77,7 +78,7 @@ The `story` command analyzes the ratio between these to determine your "collabor
 
 ## What does "concurrent Claude instances" mean?
 
-The tool detects when you were running multiple Claude Code sessions simultaneously (within 30 minutes of each other). This indicates parallel workflows—working on multiple tasks or projects at once.
+The estimate counts the largest number of sessions starting within a 30-minute window. Two short, sequential sessions can fall in the same window, so the number can overstate simultaneous use.
 
 ## How do I generate my "Wrapped" story?
 
@@ -205,7 +206,7 @@ The `story` command classifies your work style:
 
 Make sure:
 1. You have Claude Code installed and have used it at least once
-2. The `~/.claude/projects/` directory exists
+2. The `projects/` directory exists under `CLAUDE_CONFIG_DIR` or the default `~/.claude/`
 3. You're running the command as the same user who runs Claude Code
 
 Check with:

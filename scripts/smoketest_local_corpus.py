@@ -5,9 +5,9 @@ Run from the repository root:
 
     uv run --locked python scripts/smoketest_local_corpus.py
 
-The smoke test exercises the installed CLI surface against ~/.claude/projects,
-captures command output instead of printing transcript content, and deletes any
-exported artifacts by default.
+The smoke test checks every transcript under the configured Claude projects
+directory, prints aggregate counts and numeric producer versions, and exercises
+the CLI. Command output stays private and temporary exports are removed by default.
 """
 
 from __future__ import annotations
@@ -16,12 +16,13 @@ import argparse
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from claude_history_explorer.parser import parse_session
+from claude_history_explorer.parser import MAX_LINE_BYTES, parse_session
 from claude_history_explorer.projects import list_projects
 
 CLI = [sys.executable, "-m", "claude_history_explorer.cli"]
@@ -56,14 +57,9 @@ class CorpusSelection:
     project_path: str
     session_id: str
     wrapped_year: int
-    search_pattern: str
     project_count: int
     session_count: int
     message_count: int
-
-
-def _safe_label(args: Sequence[str]) -> str:
-    return "claude-history " + " ".join(shlex.quote(arg) for arg in args)
 
 
 def run_cli(args: Sequence[str], *, label: str | None = None, timeout: int = 90) -> str:
@@ -75,17 +71,15 @@ def run_cli(args: Sequence[str], *, label: str | None = None, timeout: int = 90)
         cwd=PROJECT_ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=timeout,
         check=False,
     )
-    display = label or _safe_label(args)
+    # Arguments and either output stream may contain private transcript data.
     if result.returncode != 0:
-        stderr = result.stderr.strip().splitlines()[:3]
-        raise SmokeFailure(
-            f"{display} failed with exit {result.returncode}; stderr={stderr!r}; "
-            f"stdout_bytes={len(result.stdout.encode('utf-8', errors='replace'))}"
-        )
+        command = args[0] if args and args[0] in COMMANDS else ""
+        display = label or f"claude-history {command}".strip()
+        raise SmokeFailure(f"{display} failed with exit {result.returncode}")
     return result.stdout
 
 
@@ -103,54 +97,114 @@ def require_file(path: Path, label: str) -> None:
     require(path.stat().st_size > 0, f"{label} created an empty {path.name}")
 
 
-def _find_search_pattern(session) -> str:
-    """Find a literal token that should match the selected session."""
-    for message in session.messages:
-        for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{2,}", message.content):
-            if 3 <= len(token) <= 64:
-                return re.escape(token)
-    return "."  # Last-resort regex: any non-empty message content.
+def _is_candidate(record: dict) -> bool:
+    """Recognize visible text or tool calls independently of the parser."""
+    role = record.get("type")
+    if role not in ("user", "assistant"):
+        return False
+    if role == "user" and (record.get("isMeta") is True or record.get("promptSource") == "system"):
+        return False
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if not isinstance(content, list):
+        return False
+    for part in content:
+        if isinstance(part, dict):
+            if part.get("type") == "tool_use":
+                return True
+            if part.get("type") == "text":
+                part = part.get("text")
+        if isinstance(part, str) and part.strip():
+            return True
+    return False
+
+
+def _inspect_transcript(path: Path) -> tuple[bool, set[str], int]:
+    """Count versions once per file, without retaining the transcript."""
+    versions = set()
+    expected = False
+    oversized = 0
+    with path.open("rb") as stream:
+        while line := stream.readline(MAX_LINE_BYTES + 1):
+            if len(line) > MAX_LINE_BYTES:
+                oversized += 1
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(MAX_LINE_BYTES + 1)
+                continue
+            try:
+                record = json.loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            version = record.get("version")
+            if isinstance(version, str) and re.fullmatch(
+                r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}", version
+            ):
+                versions.add(version)
+            expected = expected or _is_candidate(record)
+    return expected, versions, oversized
 
 
 def select_corpus() -> CorpusSelection:
     projects = list_projects()
-    require(projects, "No Claude Code projects found in ~/.claude/projects")
+    require(bool(projects), "No Claude Code projects found")
 
     total_sessions = sum(len(project.session_files) for project in projects)
     current_year = time.localtime().tm_year
-    fallback = None
+    selected = None
+    versions: Counter[str] = Counter()
+    nested = expected = nonempty = dropped = unreadable = oversized = 0
 
     for project in projects:
         for session_file in project.session_files:
-            session = parse_session(session_file, project.path)
-            if session.message_count == 0:
+            if session_file.parent != project.dir_path and session_file.parent.name == "subagents":
+                nested += 1
+            try:
+                candidate, producers, skipped = _inspect_transcript(session_file)
+                session = parse_session(session_file, project.path)
+            except OSError:
+                unreadable += 1
                 continue
-            if fallback is None:
-                fallback = (project, session)
-            if session.start_time and 2024 <= session.start_time.year <= current_year:
-                return CorpusSelection(
+            oversized += skipped
+            versions.update(producers)
+            expected += candidate
+            if not session.message_count:
+                dropped += candidate
+                continue
+            nonempty += 1
+            # Prefer a small session for the CLI export checks.
+            if (
+                session.start_time
+                and 2024 <= session.start_time.year <= current_year
+                and (selected is None or session.message_count < selected.message_count)
+            ):
+                selected = CorpusSelection(
                     project_path=project.path,
                     session_id=session.session_id,
                     wrapped_year=session.start_time.year,
-                    search_pattern=_find_search_pattern(session),
                     project_count=len(projects),
                     session_count=total_sessions,
                     message_count=session.message_count,
                 )
+            del session  # Release messages before parsing the next file.
 
-    require(fallback is not None, "No parseable non-empty sessions found in local corpus")
-    project, session = fallback
-    year = session.start_time.year if session.start_time else current_year
-    require(2024 <= year <= current_year, "No session year is valid for Wrapped smoke testing")
-    return CorpusSelection(
-        project_path=project.path,
-        session_id=session.session_id,
-        wrapped_year=year,
-        search_pattern=_find_search_pattern(session),
-        project_count=len(projects),
-        session_count=total_sessions,
-        message_count=session.message_count,
+    print(
+        f"Projects {len(projects)}, transcripts {total_sessions}, nested agents {nested}. "
+        f"Expected nonempty {expected}, parsed nonempty {nonempty}, unexpected empty {dropped}, "
+        f"unreadable {unreadable}, oversized lines {oversized}."
     )
+    common = ", ".join(f"{version} ({files})" for version, files in versions.most_common(5))
+    print(f"Producer versions {len(versions)}. Most common by file count {common or 'none'}.")
+    require(not dropped, "Parsed zero messages in transcripts containing text or tool calls")
+    require(not unreadable, "Some discovered transcripts could not be read")
+    if selected is None:
+        raise SmokeFailure("No nonempty session with a timestamp in a supported Wrapped year")
+    return selected
 
 
 def check_cli_help_and_examples() -> None:
@@ -243,10 +297,10 @@ def check_session_browsing_and_search(selection: CorpusSelection) -> None:
         (["--case-sensitive", "--limit", "1", "--context", "0"], "search --case-sensitive"),
     ):
         output = run_cli(
-            ["search", selection.search_pattern, "--project", selection.project_path, *extra_args],
-            label=f"claude-history {label} <corpus-token> --project {project_label}",
+            ["search", ".", "--project", selection.project_path, *extra_args],
+            label=f"claude-history {label} . --project {project_label}",
         )
-        require("No matches found" not in output, f"{label} did not match the selected corpus token")
+        require("Match Found" in output, f"{label} did not find content or a tool call")
 
 
 def check_exports_summaries_and_stories(selection: CorpusSelection, workdir: Path) -> None:
@@ -333,7 +387,7 @@ def run_check(name: str, func: Callable[[], None], timings: list[tuple[str, floa
     func()
     elapsed = time.perf_counter() - start
     timings.append((name, elapsed))
-    print(f"✓ {name} ({elapsed:.2f}s)")
+    print(f"Passed {name} ({elapsed:.2f}s)")
 
 
 def main() -> int:
@@ -346,47 +400,35 @@ def main() -> int:
     args = parser.parse_args()
 
     print("Local Claude corpus smoke test")
-    selection = select_corpus()
-    print(
-        "Corpus: "
-        f"{selection.project_count} project(s), "
-        f"{selection.session_count} session file(s); "
-        f"selected 1 session with {selection.message_count} message(s); "
-        f"Wrapped year {selection.wrapped_year}."
-    )
-
     timings: list[tuple[str, float]] = []
-    temp_context = tempfile.TemporaryDirectory(prefix="claude-history-local-smoke-")
     try:
-        workdir = Path(temp_context.name)
-        run_check("help, version, and examples", check_cli_help_and_examples, timings)
-        run_check("discovery and stats", lambda: check_discovery_and_stats(selection), timings)
-        run_check("sessions, show, and search", lambda: check_session_browsing_and_search(selection), timings)
-        run_check(
-            "export, summary, and story outputs",
-            lambda: check_exports_summaries_and_stories(selection, workdir),
-            timings,
+        selection = select_corpus()
+        prefix = "claude-history-local-smoke-"
+        temp_context = (
+            nullcontext(tempfile.mkdtemp(prefix=prefix))
+            if args.keep_artifacts
+            else tempfile.TemporaryDirectory(prefix=prefix)
         )
-        run_check("wrapped generate/decode", lambda: check_wrapped(selection), timings)
+        with temp_context as directory:
+            workdir = Path(directory)
+            if args.keep_artifacts:
+                print(f"Keeping exports in the system temporary directory under {workdir.name}")
+            run_check("help, version, and examples", check_cli_help_and_examples, timings)
+            run_check("discovery and stats", lambda: check_discovery_and_stats(selection), timings)
+            run_check("sessions, show, and search", lambda: check_session_browsing_and_search(selection), timings)
+            run_check(
+                "export, summary, and story outputs",
+                lambda: check_exports_summaries_and_stories(selection, workdir),
+                timings,
+            )
+            run_check("wrapped generate/decode", lambda: check_wrapped(selection), timings)
     except SmokeFailure as exc:
-        print(f"✗ smoke test failed: {exc}", file=sys.stderr)
-        if args.keep_artifacts:
-            print(f"Artifacts kept at: {temp_context.name}", file=sys.stderr)
-        else:
-            temp_context.cleanup()
+        print(f"Smoke test failed ({exc})", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive CLI boundary
-        print(f"✗ unexpected smoke test error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        if args.keep_artifacts:
-            print(f"Artifacts kept at: {temp_context.name}", file=sys.stderr)
-        else:
-            temp_context.cleanup()
+        # The exception text can contain paths, child arguments or message content.
+        print(f"Unexpected smoke test error ({type(exc).__name__})", file=sys.stderr)
         return 1
-
-    if args.keep_artifacts:
-        print(f"Artifacts kept at: {temp_context.name}")
-    else:
-        temp_context.cleanup()
 
     total = sum(elapsed for _, elapsed in timings)
     print(f"All {len(timings)} smoke-test groups passed in {total:.2f}s.")

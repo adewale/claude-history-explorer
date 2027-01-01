@@ -6,7 +6,7 @@ This module provides functions to generate development narratives:
 """
 
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from .constants import (
     ACTIVITY_INTENSITY_HIGH,
@@ -21,7 +21,7 @@ from .constants import (
     SESSION_LENGTH_LONG,
     SESSION_LENGTH_STANDARD,
 )
-from .models import GlobalStory, Project, ProjectStory, SessionInfo
+from .models import GlobalStory, Project, ProjectStory, SessionInfo, is_agent_session
 from .parser import parse_session
 from .projects import list_projects
 from .utils import classify
@@ -50,8 +50,11 @@ def generate_project_story(project: Project) -> ProjectStory:
     # Collect all sessions
     sessions: list[SessionInfo] = []
     for session_file in project.session_files:
-        session = parse_session(session_file, project.path)
-        is_agent = session_file.name.startswith("agent-")
+        try:
+            session = parse_session(session_file, project.path)
+        except OSError:
+            continue
+        is_agent = is_agent_session(session_file)
         info = SessionInfo.from_session(session, is_agent)
         if info is not None:
             sessions.append(info)
@@ -108,25 +111,12 @@ def generate_project_story(project: Project) -> ProjectStory:
             concurrent_claude_instances, right - left + 1
         )
 
-    # Generate insights about concurrent usage
-    concurrent_insights: list[str] = []
-    if concurrent_claude_instances > 3:
-        concurrent_insights.append(
-            f"Highly parallel workflow - used up to {concurrent_claude_instances} Claude instances simultaneously"
-        )
-    elif concurrent_claude_instances > 2:
-        concurrent_insights.append(
-            f"Parallel development patterns - often used {concurrent_claude_instances} Claude instances at once"
-        )
-    elif concurrent_claude_instances > 1:
-        concurrent_insights.append(
-            f"Occasional multi-instance workflow - used up to {concurrent_claude_instances} Claude instances"
-        )
-
-    if concurrent_claude_instances <= 1:
-        concurrent_insights.append(
-            "Sequential workflow - used one Claude instance at a time"
-        )
+    concurrent_insights = [
+        f"Estimated peak of {concurrent_claude_instances} Claude instances "
+        f"based on starts within {CONCURRENT_WINDOW_MINUTES} minutes"
+        if concurrent_claude_instances > 1
+        else f"No two sessions started within {CONCURRENT_WINDOW_MINUTES} minutes"
+    ]
 
     # Agent collaboration analysis
     agent_sessions = len([s for s in sessions if s.is_agent])
@@ -332,19 +322,13 @@ def generate_global_story() -> GlobalStory:
 
     # Project switching patterns
     recent_activity: list[tuple] = []
-    if project_stories:
-        now = datetime.now(project_stories[0].birth_date.tzinfo)
-        for story in project_stories:
-            # Make both times comparable
-            story_time = story.last_active
-            if story_time.tzinfo != now.tzinfo:
-                if story_time.tzinfo is None:
-                    story_time = story_time.replace(tzinfo=now.tzinfo)
-                else:
-                    now = now.replace(tzinfo=story_time.tzinfo)
-
-            if story_time >= now - timedelta(days=7):
-                recent_activity.append((story.last_active, story.project_name))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    for story in project_stories:
+        story_time = story.last_active
+        if story_time.tzinfo is None:
+            story_time = story_time.replace(tzinfo=timezone.utc)
+        if story_time >= cutoff:
+            recent_activity.append((story_time, story.project_name))
 
     recent_activity.sort()
 

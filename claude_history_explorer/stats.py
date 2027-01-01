@@ -8,8 +8,8 @@ This module provides functions to calculate usage statistics:
 import re
 
 from .constants import WORK_TYPE_PATTERNS
-from .models import GlobalStats, Project, ProjectStats
-from .parser import parse_session
+from .models import GlobalStats, Project, ProjectStats, is_agent_session
+from .parser import parse_session_with_size
 from .projects import find_project, list_projects
 from .utils import format_duration
 
@@ -26,8 +26,8 @@ def _classify_project(path: str) -> str:
 def calculate_project_stats(project: Project) -> ProjectStats:
     """Calculate detailed statistics for a single project.
 
-    Parses all session files to compute message counts, durations,
-    agent usage, and storage metrics.
+    Compute message counts, durations, agent usage and storage from
+    successfully read session files, including empty files.
 
     Args:
         project: Project to analyze
@@ -45,22 +45,23 @@ def calculate_project_stats(project: Project) -> ProjectStats:
     total_duration_minutes = 0
     agent_sessions = 0
     main_sessions = 0
+    skipped_sessions = 0
     total_size_bytes = 0
     longest_duration_minutes = 0
     most_recent_session = None
 
     for session_file in project.session_files:
-        # File size
+        # A path can disappear after discovery. Commit its metrics only once
+        # the same read has yielded both the session and its byte count.
         try:
-            total_size_bytes += session_file.stat().st_size
+            session, bytes_read = parse_session_with_size(session_file, project.path)
         except OSError:
+            skipped_sessions += 1
             continue
-
-        # Parse session
-        session = parse_session(session_file, project.path)
+        total_size_bytes += bytes_read
 
         # Count agent vs main sessions
-        if session_file.name.startswith("agent-"):
+        if is_agent_session(session_file):
             agent_sessions += 1
         else:
             main_sessions += 1
@@ -80,13 +81,13 @@ def calculate_project_stats(project: Project) -> ProjectStats:
         ):
             most_recent_session = session.start_time
 
-    avg_messages = (
-        total_messages / project.session_count if project.session_count > 0 else 0
-    )
+    total_sessions = main_sessions + agent_sessions
+    avg_messages = total_messages / total_sessions if total_sessions else 0
 
     return ProjectStats(
         project=project,
-        total_sessions=project.session_count,
+        total_sessions=total_sessions,
+        skipped_sessions=skipped_sessions,
         total_messages=total_messages,
         total_user_messages=total_user_messages,
         total_duration_minutes=total_duration_minutes,

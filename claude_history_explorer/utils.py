@@ -9,7 +9,8 @@ This module provides shared helper functions used across the package:
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from itertools import pairwise
 
 # Import Message type for type hints (avoiding circular import at runtime)
 from typing import TYPE_CHECKING
@@ -137,15 +138,18 @@ def _active_duration_minutes(
         - Raw duration: 240 minutes
         - Active duration: 5 + 5 + 30 = 40 minutes (gap capped at 30)
     """
-    timestamps = [m.timestamp for m in messages if m.timestamp is not None]
+    timestamps = []
+    for message in messages:
+        if message.timestamp is not None:
+            timestamps.append(message.timestamp)
+        if message.block_timestamps:
+            timestamps.extend(message.block_timestamps)
     if len(timestamps) < 2:
         return 0
 
     timestamps.sort()
-    total_minutes = 0
-
-    for i in range(1, len(timestamps)):
-        gap = (timestamps[i] - timestamps[i - 1]).total_seconds() / 60
-        total_minutes += min(gap, max_gap_minutes)
-
-    return int(total_minutes)
+    cap = timedelta(minutes=max_gap_minutes)
+    total = timedelta()
+    for earlier, later in pairwise(timestamps):
+        total += min(later - earlier, cap)
+    return total // timedelta(minutes=1)

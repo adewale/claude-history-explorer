@@ -50,15 +50,20 @@ class TokenUsage:
     def from_message_data(cls, message_data: dict) -> Optional["TokenUsage"]:
         """Extract token usage from assistant message data."""
         usage = message_data.get("usage", {})
-        if not usage:
+        if not isinstance(usage, dict) or not usage:
             return None
 
+        def count(key: str) -> int:
+            value = usage.get(key)
+            return value if type(value) is int and value >= 0 else 0
+
+        model = message_data.get("model")
         return cls(
-            input_tokens=usage.get("input_tokens", 0),
-            output_tokens=usage.get("output_tokens", 0),
-            cache_creation_tokens=usage.get("cache_creation_input_tokens", 0),
-            cache_read_tokens=usage.get("cache_read_input_tokens", 0),
-            model=message_data.get("model", ""),
+            input_tokens=count("input_tokens"),
+            output_tokens=count("output_tokens"),
+            cache_creation_tokens=count("cache_creation_input_tokens"),
+            cache_read_tokens=count("cache_read_input_tokens"),
+            model=model if isinstance(model, str) else "",
         )
 
 
@@ -72,6 +77,7 @@ class Message:
         timestamp: When the message was sent (may be None)
         tool_uses: List of tools used by assistant (name and input)
         token_usage: Token usage stats (assistant messages only)
+        block_timestamps: Activity times of additional blocks of the same response
 
     Example:
         >>> msg = Message(role="user", content="Hello")
@@ -84,6 +90,7 @@ class Message:
     timestamp: datetime | None = None
     tool_uses: list = field(default_factory=list)
     token_usage: TokenUsage | None = None
+    block_timestamps: list[datetime] | None = field(default=None, repr=False)
 
     @classmethod
     def from_json(cls, data: dict) -> Optional["Message"]:
@@ -98,6 +105,11 @@ class Message:
         msg_type = data.get("type")
 
         if msg_type not in ("user", "assistant"):
+            return None
+        # Claude Code records background task notifications as synthetic user turns.
+        if msg_type == "user" and (
+            data.get("promptSource") == "system" or data.get("isMeta") is True
+        ):
             return None
 
         role = msg_type
@@ -116,22 +128,18 @@ class Message:
                 if isinstance(item, str):
                     content_parts.append(item)
                 elif isinstance(item, dict):
-                    if item.get("type") == "text":
-                        content_parts.append(item.get("text", ""))
+                    if item.get("type") == "text" and isinstance(item.get("text"), str):
+                        content_parts.append(item["text"])
                     elif item.get("type") == "tool_use":
+                        name = item.get("name")
+                        args = item.get("input")
                         tool_uses.append(
                             {
-                                "name": item.get("name", "unknown"),
-                                "input": item.get("input", {}),
+                                "name": name if isinstance(name, str) else "unknown",
+                                "input": args if isinstance(args, dict) else {},
                             }
                         )
                     # tool_result types are intentionally skipped
-
-        # Handle direct user messages
-        if role == "user" and not content_parts:
-            direct_content = message_data.get("content")
-            if isinstance(direct_content, str):
-                content_parts.append(direct_content)
 
         timestamp = None
         if "timestamp" in data:
@@ -173,8 +181,8 @@ class Session:
         project_path: Decoded path to the project
         file_path: Path to the JSONL file
         messages: List of Message objects
-        start_time: Timestamp of first message
-        end_time: Timestamp of last message
+        start_time: Earliest message timestamp
+        end_time: Latest message timestamp
         slug: Optional session slug/title
 
     Properties:
@@ -226,6 +234,11 @@ class Session:
         return "unknown"
 
 
+def is_agent_session(path: Path) -> bool:
+    """Both legacy flat files and nested subagent transcripts use this prefix."""
+    return path.name.startswith("agent-")
+
+
 @dataclass
 class Project:
     """A Claude Code project with its session files.
@@ -254,7 +267,7 @@ class Project:
     session_files: list[Path] = field(default_factory=list)
 
     @classmethod
-    def from_dir(cls, dir_path: Path) -> "Project":
+    def from_dir(cls, dir_path: Path, *, custom_name: bool = False) -> "Project":
         """Create a Project from a directory path.
 
         Args:
@@ -264,7 +277,7 @@ class Project:
             Project instance with decoded path and session files
         """
         name = dir_path.name
-        decoded_path = cls._decode_project_path(name)
+        decoded_path = name if custom_name else cls._decode_project_path(name)
 
         def _safe_mtime(p: Path) -> float:
             try:
@@ -272,9 +285,22 @@ class Project:
             except OSError:
                 return 0.0
 
-        session_files = sorted(
-            dir_path.glob("*.jsonl"), key=_safe_mtime, reverse=True
-        )
+        # Only scan the two transcript layouts. Other JSONL files beneath a
+        # session (for example tool outputs) are not conversations.
+        session_files = []
+        for entry in dir_path.iterdir():
+            if entry.is_symlink():
+                continue
+            if entry.suffix == ".jsonl" and entry.is_file():
+                session_files.append(entry)
+            elif entry.is_dir():
+                agents = entry / "subagents"
+                if not agents.is_symlink() and agents.is_dir():
+                    session_files.extend(
+                        child for child in agents.glob("agent-*.jsonl")
+                        if not child.is_symlink() and child.is_file()
+                    )
+        session_files.sort(key=_safe_mtime, reverse=True)
 
         return cls(
             name=name, path=decoded_path, dir_path=dir_path, session_files=session_files
@@ -465,13 +491,14 @@ class ProjectStats:
 
     Attributes:
         project: The Project object
-        total_sessions: Number of session files
+        total_sessions: Number of successfully read session files
+        skipped_sessions: Paths that could not be opened or read to completion
         total_messages: Sum of all messages
         total_user_messages: Sum of user messages only
         total_duration_minutes: Sum of all session durations
         agent_sessions: Count of agent-* sessions
         main_sessions: Count of non-agent sessions
-        total_size_bytes: Total file size on disk
+        total_size_bytes: Bytes consumed from successfully read files
         avg_messages_per_session: Mean messages per session
         longest_session_duration: Human-readable longest session
         most_recent_session: Timestamp of most recent activity
@@ -494,6 +521,7 @@ class ProjectStats:
     longest_session_duration: str
     most_recent_session: datetime | None
     work_type: str = "coding"
+    skipped_sessions: int = 0
 
     @property
     def total_size_mb(self) -> float:
@@ -563,6 +591,10 @@ class GlobalStats:
     most_active_project: str
     largest_project: str
     most_recent_activity: datetime | None
+
+    @property
+    def skipped_sessions(self) -> int:
+        return sum(project.skipped_sessions for project in self.projects)
 
     @property
     def total_size_mb(self) -> float:

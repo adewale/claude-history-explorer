@@ -601,6 +601,11 @@ function validateNumberArray(name: string, value: unknown, length: number, max =
   return value.every((item) => isFiniteNumber(item, 0, max)) ? null : `Invalid ${name} values`;
 }
 
+// Python slices names by Unicode code point. String.length counts UTF-16 units.
+function validName(value: unknown, limit: number): boolean {
+  return typeof value === 'string' && Array.from(value).length <= limit;
+}
+
 /**
  * Validate a V3 story
  */
@@ -643,7 +648,7 @@ export function validateStoryV3(story: WrappedStoryV3): { valid: boolean; error?
     return { valid: false, error: 'Invalid top projects' };
   }
   for (const project of story.tp) {
-    if (!project || typeof project.n !== 'string' || project.n.length > MAX_PROJECT_NAME_LENGTH) return { valid: false, error: 'Invalid project name' };
+    if (!project || !validName(project.n, MAX_PROJECT_NAME_LENGTH)) return { valid: false, error: 'Invalid project name' };
     if (![project.m, project.h, project.d, project.s].every((value) => isFiniteNumber(value, 0))) return { valid: false, error: 'Invalid project stats' };
     if (!isFiniteNumber(project.ar, 0, 100)) return { valid: false, error: 'Invalid project agent ratio' };
   }
@@ -660,7 +665,7 @@ export function validateStoryV3(story: WrappedStoryV3): { valid: boolean; error?
   if (!isFiniteNumber(story.ls, 0)) {
     return { valid: false, error: 'Invalid longest session' };
   }
-  if (story.n !== undefined && (typeof story.n !== 'string' || story.n.length > MAX_DISPLAY_NAME_LENGTH)) {
+  if (story.n !== undefined && !validName(story.n, MAX_DISPLAY_NAME_LENGTH)) {
     return { valid: false, error: 'Invalid display name' };
   }
   if (!story.tk || typeof story.tk !== 'object') {

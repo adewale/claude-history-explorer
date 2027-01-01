@@ -3,7 +3,7 @@
 [![CI](https://github.com/adewale/claude-history-explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/adewale/claude-history-explorer/actions/workflows/ci.yml)
 
 A Python CLI tool to explore, search and visualise your Claude Code conversation history.
-The history is stored locally at `~/.claude/projects/` and this tool turns raw JSONL files into searchable conversations and insights about your coding journey.
+The explorer reads local JSONL files from `~/.claude/projects/` or the projects directory under `CLAUDE_CONFIG_DIR`. It supports main sessions and both flat and nested subagent logs. See [transcript compatibility and local checks](docs/TRANSCRIPT_COMPATIBILITY.md).
 
 ## Highlights
 
@@ -83,7 +83,7 @@ claude-history sessions "Documents/work" -n 5
 
 ### show
 
-Display messages from a session. Session ID can be a partial match.
+Display messages from a session. Session ID can be a partial match. If two subagents share a filename, use the exact `<session-id>/subagents/agent-<agent-id>` with `show` or `export`.
 
 ```bash
 claude-history show e5c477f0
@@ -120,6 +120,8 @@ claude-history search "function" -C 200
 | `-C, --context` | Characters of context around match (default: 100) |
 
 ### export
+
+For `export`, `summary` and `story`, choose a regular output file outside Claude history. The CLI replaces the destination atomically. If two writes overlap, the last complete report wins. See [output safeguards](TRUST.md#core-guarantee-history-is-read-only).
 
 Export a session to JSON, Markdown, or plain text.
 
@@ -218,12 +220,13 @@ claude-history wrapped --decode "https://..."
 
 ## How Claude Code Stores History
 
-Claude Code stores conversation history in:
+The default layout includes both older flat agent transcripts and newer nested ones.
 
 ```
 ~/.claude/projects/
 ├── -Users-username-path-to-project1/
 │   ├── session-id-1.jsonl
+│   ├── session-id-1/subagents/agent-abc.jsonl
 │   ├── session-id-2.jsonl
 │   └── agent-xyz.jsonl
 ├── -Users-username-path-to-project2/
@@ -232,9 +235,9 @@ Claude Code stores conversation history in:
 
 - Project directories are named with an encoded filesystem path. Unix paths look like `-Users-username-path-to-project`, Windows drive paths like `C--Users-username-path-to-project`, and UNC paths like `--server-share-project`.
 - Decoding is ambiguity-aware: when possible, the tool probes existing filesystem components to preserve dots, spaces, underscores, and hyphenated names.
-- Each `.jsonl` file is a conversation session
-- Files prefixed with `agent-` are sub-agent conversations
-- Each line in a JSONL file is a JSON object representing a message or event
+- A transcript contains JSON objects for messages and events, one per line. A single response may span several lines.
+- Each discovered `agent-*.jsonl` transcript counts as a separate subagent session.
+- If Claude Code uses a custom project directory name, set the same `CLAUDE_CODE_PROJECT_DIR_NAME` when running the explorer.
 
 ## Development
 
